@@ -5,13 +5,20 @@ from domain import editions as editions_module
 from domain import roads as roads_module
 from runtime.errors import BusinessError
 
+INQUIRY = '问路'
+
+
+def is_repair(row):
+    """A slip filed for anything other than an inquiry is a repair household."""
+    return row is not None and row['usage'] != 'public'
+
 
 def derive(conn, house_no, incoming, purpose, editions, roads):
     ward = conn.execute('SELECT ward FROM districts_current WHERE ref=?', (roads['districts_ref'],)).fetchone()[0]
     has_side = roads['parity']=='both' or (house_no % 2 == int(roads['parity']=='odd'))
     if not has_side or not roads['first_no'] <= house_no <= roads['last_no']:
         raise BusinessError('House number cannot be confirmed for this street', code='domain_rejection')
-    return {'delivery_form': f"{ward} {roads['official']}{house_no}号", 'usage': 'public' if purpose=='问路' else 'needs_review'}
+    return {'delivery_form': f"{ward} {roads['official']}{house_no}号", 'usage': 'public' if purpose==INQUIRY else 'needs_review'}
 
 
 def current(conn, reference):
@@ -91,9 +98,16 @@ def inspect(conn, body, role):
     if row is None:
         raise BusinessError("Reference does not exist", 404, code="not_found")
     active = read_live(conn, reference)
+    if role == "viewer" and is_repair(row):
+        return repair_stub(row)
     if active is None and role == "viewer":
         return {"ref": reference, "revision": row["revision"], "status": "unavailable"}
     return {**dict(row), "status": "current" if active is not None else "unavailable"}
+
+
+def repair_stub(row):
+    """The public may know a repair slip exists, never its number or wording."""
+    return {"ref": row["ref"], "revision": row["revision"], "status": "unavailable"}
 
 
 def history(conn, body, role):
@@ -106,7 +120,11 @@ def history(conn, body, role):
     ).fetchall()
     if not rows and current(conn, reference) is None:
         raise BusinessError("Reference does not exist", 404, code="not_found")
-    return {"ref": reference, "revisions": [dict(row) for row in rows]}
+    if role == "viewer":
+        revisions = [repair_stub(row) if is_repair(row) else dict(row) for row in rows]
+    else:
+        revisions = [dict(row) for row in rows]
+    return {"ref": reference, "revisions": revisions}
 
 
 def withdraw(conn, body, role):
@@ -135,6 +153,8 @@ def available(conn, body, role):
     for candidate in candidates:
         row = read_live(conn, candidate["ref"])
         if row is not None:
+            if role == "viewer" and is_repair(row):
+                continue
             entries.append(row)
             if len(entries) >= maximum:
                 break
